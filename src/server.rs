@@ -1,5 +1,5 @@
 use std::future::Future;
-use std::io::{self, BufRead as _};
+use std::io;
 #[cfg(unix)]
 use std::os::unix::io::{AsRawFd, RawFd};
 #[cfg(windows)]
@@ -8,11 +8,15 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
-use rustls::server::AcceptedAlert;
-use rustls::{ServerConfig, ServerConnection};
+use rustls::server::ServerHandshake;
+use rustls::{Connection, NeedsInput, ServerConfig, ServerSide, Tcp, TlsInputBuffer, VecInput};
 use tokio::io::{AsyncBufRead, AsyncRead, AsyncWrite, ReadBuf};
 
-use crate::common::{IoSession, MidHandshake, Stream, SyncReadAdapter, SyncWriteAdapter, TlsState};
+use crate::common::{
+    CursorVec, IoSession, MidHandshake, Stream, TlsState, poll_flush_tls, poll_read_tls,
+};
+
+type ServerConnection = Connection<ServerSide, Tcp>;
 
 /// A wrapper around a `rustls::ServerConfig`, providing an async `accept` method.
 #[derive(Clone)]
@@ -46,13 +50,11 @@ impl TlsAcceptor {
     /// As with [`Self::accept()`] you likely want to wrap this in a timeout to
     /// bound the handshake time.
     ///
-    /// The `f` handler is given a mutable reference to a [`ServerConnection`][] that can be used
-    /// to configure the connection before the handshake, for example, adjusting the buffer limit.
+    /// The `f` handler can use its mutable reference to configure the rustls server
+    /// connection before the handshake.
     ///
     /// Because no data has been read from `stream` yet when `f` is called ClientHello
     /// dependent state (like early data) is not yet available.
-    ///
-    /// [`ServerConnection`]: https://docs.rs/rustls/latest/rustls/server/struct.ServerConnection.html
     pub fn accept_with<IO, F>(&self, stream: IO, f: F) -> Accept<IO>
     where
         IO: AsyncRead + AsyncWrite + Unpin,
@@ -65,19 +67,24 @@ impl TlsAcceptor {
                     io: stream,
                     // TODO(eliza): should this really return an `io::Error`?
                     // Probably not...
-                    error: io::Error::new(io::ErrorKind::Other, error),
+                    error: io::Error::other(error),
                 });
             }
         };
         f(&mut session);
 
-        Accept(MidHandshake::Handshaking(TlsStream {
-            session,
-            io: stream,
-            state: TlsState::Stream,
-            need_flush: false,
-            error: None,
-        }))
+        match ServerHandshake::try_from(session) {
+            Ok(handshake) => Accept(MidHandshake::Handshaking(Accepting::new(
+                stream,
+                handshake,
+                VecInput::default(),
+                CursorVec::default(),
+            ))),
+            Err(error) => Accept(MidHandshake::Error {
+                io: stream,
+                error: io::Error::other(error),
+            }),
+        }
     }
 
     /// Get a read-only reference to underlying config
@@ -95,9 +102,12 @@ impl TlsAcceptor {
 /// [`ServerConfig`]: https://docs.rs/rustls/latest/rustls/server/struct.ServerConfig.html
 /// [`ClientHello`]: https://docs.rs/rustls/latest/rustls/server/struct.ClientHello.html
 pub struct LazyConfigAcceptor<IO> {
-    acceptor: rustls::server::Acceptor,
+    handshake: Option<NeedsInput<ServerSide>>,
     io: Option<IO>,
-    alert: Option<(rustls::Error, AcceptedAlert)>,
+    input: VecInput,
+    tls: CursorVec,
+    error: Option<io::Error>,
+    need_flush: bool,
 }
 
 impl<IO> LazyConfigAcceptor<IO>
@@ -121,11 +131,14 @@ where
     ///
     /// [`tokio::time::timeout_at`]: https://docs.rs/tokio/latest/tokio/time/fn.timeout_at.html
     #[inline]
-    pub fn new(acceptor: rustls::server::Acceptor, io: IO) -> Self {
+    pub fn new(io: IO) -> Self {
         Self {
-            acceptor,
+            handshake: Some(ServerHandshake::start()),
             io: Some(io),
-            alert: None,
+            input: VecInput::default(),
+            tls: CursorVec::default(),
+            error: None,
+            need_flush: false,
         }
     }
 
@@ -146,13 +159,13 @@ where
     /// let listener = tokio::net::TcpListener::bind("127.0.0.1:4443").await.unwrap();
     /// let (stream, _) = listener.accept().await.unwrap();
     ///
-    /// let acceptor = tokio_rustls::LazyConfigAcceptor::new(rustls::server::Acceptor::default(), stream);
+    /// let acceptor = tokio_rustls::LazyConfigAcceptor::new(stream);
     /// tokio::pin!(acceptor);
     ///
     /// match acceptor.as_mut().await {
     ///     Ok(start) => {
-    ///         let clientHello = start.client_hello();
-    ///         let config = choose_server_config(clientHello);
+    ///         let client_hello = start.client_hello();
+    ///         let config = choose_server_config(client_hello);
     ///         let stream = start.into_stream(config).await.unwrap();
     ///         // Proceed with handling the ServerConnection...
     ///     }
@@ -187,45 +200,46 @@ where
             let io = match this.io.as_mut() {
                 Some(io) => io,
                 None => {
-                    return Poll::Ready(Err(io::Error::new(
-                        io::ErrorKind::Other,
+                    return Poll::Ready(Err(io::Error::other(
                         "acceptor cannot be polled after acceptance",
                     )));
                 }
             };
 
-            if let Some((err, mut alert)) = this.alert.take() {
-                match alert.write(&mut SyncWriteAdapter { io, cx }) {
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                        this.alert = Some((err, alert));
-                        return Poll::Pending;
-                    }
-                    Ok(0) | Err(_) => {
-                        return Poll::Ready(Err(io::Error::new(io::ErrorKind::InvalidData, err)));
-                    }
-                    Ok(_) => {
-                        this.alert = Some((err, alert));
-                        continue;
-                    }
-                };
+            let sent = ready!(poll_flush_tls(io, &mut this.tls, &mut this.need_flush, cx));
+            if let Some(error) = this.error.take() {
+                return Poll::Ready(Err(error));
             }
+            sent?;
 
-            let mut reader = SyncReadAdapter { io, cx };
-            match this.acceptor.read_tls(&mut reader) {
-                Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()).into(),
-                Ok(_) => {}
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Poll::Pending,
-                Err(e) => return Err(e).into(),
+            if this.handshake.is_none() {
+                return Poll::Ready(Err(io::Error::other("acceptor has already completed")));
             }
+            if ready!(poll_read_tls(io, &mut this.input, cx))? == 0 {
+                return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()));
+            }
+            let handshake = this.handshake.take().expect("handshake checked above");
 
-            match this.acceptor.accept() {
-                Ok(Some(accepted)) => {
+            match handshake.process(&mut this.input, this.tls.append_vec()) {
+                Ok(ServerHandshake::Accepted(accepted)) => {
                     let io = this.io.take().unwrap();
-                    return Poll::Ready(Ok(StartHandshake { accepted, io }));
+                    return Poll::Ready(Ok(StartHandshake {
+                        accepted,
+                        io,
+                        input: std::mem::take(&mut this.input),
+                        tls: std::mem::take(&mut this.tls),
+                    }));
                 }
-                Ok(None) => {}
-                Err((err, alert)) => {
-                    this.alert = Some((err, alert));
+                Ok(ServerHandshake::NeedsInput(next)) => {
+                    this.handshake = Some(next);
+                }
+                Ok(_) => {
+                    return Poll::Ready(Err(io::Error::other(
+                        "unexpected server handshake state before configuration",
+                    )));
+                }
+                Err(error) => {
+                    this.error = Some(io::Error::new(io::ErrorKind::InvalidData, error));
                 }
             }
         }
@@ -241,22 +255,40 @@ where
 #[non_exhaustive]
 #[derive(Debug)]
 pub struct StartHandshake<IO> {
-    pub accepted: rustls::server::Accepted,
-    pub io: IO,
+    accepted: rustls::server::Accepted<Tcp>,
+    io: IO,
+    input: VecInput,
+    tls: CursorVec,
 }
 
 impl<IO> StartHandshake<IO>
 where
     IO: AsyncRead + AsyncWrite + Unpin,
 {
-    /// Create a new object from an `IO` transport and prior TLS metadata.
-    pub fn from_parts(accepted: rustls::server::Accepted, transport: IO) -> Self {
+    /// Create a staged handshake from a previously accepted ClientHello and its transport.
+    ///
+    /// Pass the same input buffer used to read the ClientHello. The buffer may already
+    /// contain more TLS records for the handshake.
+    pub fn from_parts(accepted: rustls::server::Accepted<Tcp>, io: IO, input: VecInput) -> Self {
         Self {
             accepted,
-            io: transport,
+            io,
+            input,
+            tls: CursorVec::default(),
         }
     }
 
+    /// Returns a reference to the underlying transport.
+    pub fn get_ref(&self) -> &IO {
+        &self.io
+    }
+
+    /// Returns a mutable reference to the underlying transport.
+    pub fn get_mut(&mut self) -> &mut IO {
+        &mut self.io
+    }
+
+    /// Returns the ClientHello for this connection.
     pub fn client_hello(&self) -> rustls::server::ClientHello<'_> {
         self.accepted.client_hello()
     }
@@ -270,49 +302,35 @@ where
     ///
     /// [`tokio::time::timeout_at`]: https://docs.rs/tokio/latest/tokio/time/fn.timeout_at.html
     pub fn into_stream(self, config: Arc<ServerConfig>) -> Accept<IO> {
-        self.into_stream_with(config, |_| ())
-    }
-
-    /// Similar to [`Self::into_stream()`], but calls `f` before performing the handshake.
-    ///
-    /// As with [`Self::into_stream()`] you likely want to wrap this in a timeout to
-    /// bound the handshake time.
-    ///
-    /// The `f` handler is given a mutable reference to a [`ServerConnection`][] that can be
-    /// used to configure the connection before the handshake.
-    ///
-    /// [`ServerConnection`]: https://docs.rs/rustls/latest/rustls/server/struct.ServerConnection.html
-    pub fn into_stream_with<F>(self, config: Arc<ServerConfig>, f: F) -> Accept<IO>
-    where
-        F: FnOnce(&mut ServerConnection),
-    {
-        let mut conn = match self.accepted.into_connection(config) {
-            Ok(conn) => conn,
-            Err((error, alert)) => {
-                return Accept(MidHandshake::SendAlert {
-                    io: self.io,
-                    alert,
-                    // TODO(eliza): should this really return an `io::Error`?
-                    // Probably not...
-                    error: io::Error::new(io::ErrorKind::InvalidData, error),
-                });
+        let Self {
+            accepted,
+            io,
+            input,
+            mut tls,
+        } = self;
+        match accepted.choose_config(config, tls.append_vec()) {
+            Ok(handshake) => Accept(MidHandshake::Handshaking(Accepting::new(
+                io, handshake, input, tls,
+            ))),
+            Err(error) => {
+                let error = io::Error::new(io::ErrorKind::InvalidData, error);
+                Accept(if tls.is_empty() {
+                    MidHandshake::Error { io, error }
+                } else {
+                    MidHandshake::SendAlert {
+                        io,
+                        alert: tls,
+                        error,
+                    }
+                })
             }
-        };
-        f(&mut conn);
-
-        Accept(MidHandshake::Handshaking(TlsStream {
-            session: conn,
-            io: self.io,
-            state: TlsState::Stream,
-            need_flush: false,
-            error: None,
-        }))
+        }
     }
 }
 
 /// Future returned from `TlsAcceptor::accept` which will resolve
 /// once the accept handshake has finished.
-pub struct Accept<IO>(MidHandshake<TlsStream<IO>>);
+pub struct Accept<IO>(MidHandshake<Accepting<IO>>);
 
 impl<IO> Accept<IO> {
     #[inline]
@@ -322,7 +340,7 @@ impl<IO> Accept<IO> {
 
     pub fn get_ref(&self) -> Option<&IO> {
         match &self.0 {
-            MidHandshake::Handshaking(sess) => Some(sess.get_ref().0),
+            MidHandshake::Handshaking(sess) => Some(&sess.io),
             MidHandshake::SendAlert { io, .. } => Some(io),
             MidHandshake::Error { io, .. } => Some(io),
             MidHandshake::End => None,
@@ -331,7 +349,7 @@ impl<IO> Accept<IO> {
 
     pub fn get_mut(&mut self) -> Option<&mut IO> {
         match &mut self.0 {
-            MidHandshake::Handshaking(sess) => Some(sess.get_mut().0),
+            MidHandshake::Handshaking(sess) => Some(&mut sess.io),
             MidHandshake::SendAlert { io, .. } => Some(io),
             MidHandshake::Error { io, .. } => Some(io),
             MidHandshake::End => None,
@@ -349,7 +367,7 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> Future for Accept<IO> {
 }
 
 /// Like [Accept], but returns `IO` on failure.
-pub struct FallibleAccept<IO>(MidHandshake<TlsStream<IO>>);
+pub struct FallibleAccept<IO>(MidHandshake<Accepting<IO>>);
 
 impl<IO: AsyncRead + AsyncWrite + Unpin> Future for FallibleAccept<IO> {
     type Output = Result<TlsStream<IO>, (io::Error, IO)>;
@@ -362,14 +380,26 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> Future for FallibleAccept<IO> {
 
 /// A wrapper around an underlying raw stream which implements the TLS or SSL
 /// protocol.
-#[derive(Debug)]
 pub struct TlsStream<IO> {
     pub(crate) io: IO,
     pub(crate) session: ServerConnection,
+    pub(crate) input: VecInput,
+    pub(crate) tls: CursorVec,
+    pub(crate) plaintext: CursorVec,
+    early_data: Vec<u8>,
     pub(crate) state: TlsState,
     pub(crate) need_flush: bool,
     /// Buffered error that occurred during batch reading
     pub(crate) error: Option<io::Error>,
+}
+
+impl<IO: std::fmt::Debug> std::fmt::Debug for TlsStream<IO> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TlsStream")
+            .field("io", &self.io)
+            .field("session", &self.session)
+            .finish_non_exhaustive()
+    }
 }
 
 impl<IO> TlsStream<IO> {
@@ -383,31 +413,76 @@ impl<IO> TlsStream<IO> {
         (&mut self.io, &mut self.session)
     }
 
-    #[inline]
-    pub fn into_inner(self) -> (IO, ServerConnection) {
-        (self.io, self.session)
+    /// Takes the TLS 1.3 early data received from the client.
+    ///
+    /// TLS 1.3 early data (0-RTT) may be replayed by an attacker. Only use it
+    /// for operations that are safe to repeat. Reading the stream normally
+    /// returns application data sent after the handshake.
+    pub fn take_early_data(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.early_data)
     }
 
-    /// Assembles a stream from an `IO` and an established `session`.
-    ///
-    /// This is the inverse of [`Self::into_inner()`]. It allows an established
-    /// connection to be wrapped around a different `IO`, for example to move it
-    /// to another runtime via `TcpStream::into_std()` and `TcpStream::from_std()`,
-    /// or to wrap a connection whose handshake was driven outside of this crate.
-    ///
-    /// `session` must have completed its handshake, because the `TlsStream` is
-    /// unable to drive handshakes (checked with a `debug_assert!`), and it must
-    /// not have been shut down. Plaintext already buffered in `session` remains
-    /// readable through the returned stream.
+    /// Extract the transport and TLS state, including any buffered bytes.
     #[inline]
-    pub fn from_parts(io: IO, session: ServerConnection) -> Self {
+    pub fn into_inner(self) -> (IO, TlsStream<()>) {
+        self.replace_io(())
+    }
+
+    /// Assembles a stream from a transport and established TLS state.
+    ///
+    /// Pass the state returned by [`Self::into_inner()`] to preserve buffered data
+    /// while changing transports, for example when moving to another Tokio runtime.
+    ///
+    /// You can also pass a rustls server connection whose handshake was driven
+    /// externally. In that case, the connection must have completed its handshake
+    /// and any buffered data held outside the connection must have been drained.
+    #[inline]
+    pub fn from_parts(io: IO, state: impl Into<TlsStream<()>>) -> Self {
+        state.into().replace_io(io).1
+    }
+
+    fn replace_io<NewIo>(self, io: NewIo) -> (IO, TlsStream<NewIo>) {
+        let Self {
+            io: old_io,
+            session,
+            input,
+            tls,
+            plaintext,
+            early_data,
+            state,
+            need_flush,
+            error,
+        } = self;
+        (
+            old_io,
+            TlsStream {
+                io,
+                session,
+                input,
+                tls,
+                plaintext,
+                early_data,
+                state,
+                need_flush,
+                error,
+            },
+        )
+    }
+}
+
+impl From<ServerConnection> for TlsStream<()> {
+    fn from(session: ServerConnection) -> Self {
         debug_assert!(
             !session.is_handshaking(),
             "TlsStream::from_parts() requires a completed handshake"
         );
         Self {
-            io,
+            io: (),
             session,
+            input: VecInput::default(),
+            tls: CursorVec::default(),
+            plaintext: CursorVec::default(),
+            early_data: Vec::new(),
             state: TlsState::Stream,
             need_flush: false,
             error: None,
@@ -415,28 +490,129 @@ impl<IO> TlsStream<IO> {
     }
 }
 
-impl<IO> IoSession for TlsStream<IO> {
-    type Io = IO;
-    type Session = ServerConnection;
+struct Accepting<IO> {
+    io: IO,
+    handshake: Option<ServerHandshake>,
+    input: VecInput,
+    tls: CursorVec,
+    early_data: Vec<u8>,
+    need_flush: bool,
+}
 
-    #[inline]
+impl<IO> Accepting<IO> {
+    fn new(io: IO, handshake: ServerHandshake, input: VecInput, tls: CursorVec) -> Self {
+        Self {
+            io,
+            handshake: Some(handshake),
+            input,
+            tls,
+            early_data: Vec::new(),
+            need_flush: false,
+        }
+    }
+
+    fn advance(&mut self, mut handshake: ServerHandshake) -> io::Result<()> {
+        let mut process_input = true;
+        loop {
+            handshake = match handshake {
+                ServerHandshake::NeedsInput(next) if process_input => {
+                    process_input = false;
+                    next.process(&mut self.input, self.tls.append_vec())
+                        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?
+                }
+                ServerHandshake::VerifyClientIdentity(verify) => {
+                    process_input = true;
+                    verify
+                        .with_config(self.tls.append_vec())
+                        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?
+                }
+                ServerHandshake::EarlyData(early_data) => {
+                    let (data, next) = early_data.into_next();
+                    self.early_data.extend_from_slice(&data);
+                    process_input = true;
+                    ServerHandshake::NeedsInput(next)
+                }
+                next @ (ServerHandshake::NeedsInput(_) | ServerHandshake::Complete(_)) => {
+                    self.handshake = Some(next);
+                    return Ok(());
+                }
+                _ => {
+                    return Err(io::Error::other(
+                        "unsupported rustls server handshake state",
+                    ));
+                }
+            };
+        }
+    }
+}
+
+impl<IO> IoSession for Accepting<IO> {
+    type Io = IO;
+    type Output = TlsStream<IO>;
+
     fn skip_handshake(&self) -> bool {
         false
     }
 
-    #[inline]
-    fn get_mut(&mut self) -> (&mut TlsState, &mut Self::Io, &mut Self::Session, &mut bool) {
-        (
-            &mut self.state,
-            &mut self.io,
-            &mut self.session,
-            &mut self.need_flush,
-        )
+    fn poll_handshake(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>>
+    where
+        IO: AsyncRead + AsyncWrite + Unpin,
+    {
+        loop {
+            let before = self.input.slice_mut().len();
+            let handshake = self.handshake.take().expect("in-progress handshake");
+            self.advance(handshake)?;
+
+            // Try both directions even when one is blocked. A bounded transport
+            // may require reading the peer's flight before it can accept more output.
+            let write = poll_flush_tls(&mut self.io, &mut self.tls, &mut self.need_flush, cx);
+            if matches!(self.handshake, Some(ServerHandshake::Complete(_))) {
+                return write;
+            }
+            if let Poll::Ready(Err(err)) = write {
+                return Poll::Ready(Err(err));
+            }
+
+            // State transitions can leave complete records buffered.
+            let remaining = self.input.slice_mut().len();
+            if remaining != 0 && remaining < before {
+                continue;
+            }
+
+            if self.input.has_seen_eof()
+                || ready!(poll_read_tls(&mut self.io, &mut self.input, cx))? == 0
+            {
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "tls handshake eof",
+                )));
+            }
+        }
     }
 
-    #[inline]
-    fn into_io(self) -> Self::Io {
-        self.io
+    fn need_flush(&self) -> bool {
+        self.need_flush
+    }
+
+    fn into_io_tls(self) -> (Self::Io, CursorVec) {
+        (self.io, self.tls)
+    }
+
+    fn into_output(self) -> Self::Output {
+        let Some(ServerHandshake::Complete(session)) = self.handshake else {
+            unreachable!("server handshake must complete before creating its stream");
+        };
+        TlsStream {
+            io: self.io,
+            session,
+            input: self.input,
+            tls: self.tls,
+            plaintext: CursorVec::default(),
+            early_data: self.early_data,
+            state: TlsState::Stream,
+            need_flush: self.need_flush,
+            error: None,
+        }
     }
 }
 
@@ -486,8 +662,14 @@ where
         match self.state {
             TlsState::Stream | TlsState::WriteShutdown => {
                 let this = self.get_mut();
-                let stream =
-                    Stream::new(&mut this.io, &mut this.session).set_eof(!this.state.readable());
+                let stream = Stream::new(
+                    &mut this.io,
+                    &mut this.session,
+                    &mut this.input,
+                    &mut this.tls,
+                    &mut this.plaintext,
+                )
+                .set_eof(!this.state.readable());
 
                 match stream.poll_fill_buf(cx) {
                     Poll::Ready(Ok(buf)) => {
@@ -511,7 +693,7 @@ where
     }
 
     fn consume(mut self: Pin<&mut Self>, amt: usize) {
-        self.session.reader().consume(amt);
+        self.plaintext.consume(amt);
     }
 }
 
@@ -527,8 +709,14 @@ where
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
-        let mut stream =
-            Stream::new(&mut this.io, &mut this.session).set_eof(!this.state.readable());
+        let mut stream = Stream::new(
+            &mut this.io,
+            &mut this.session,
+            &mut this.input,
+            &mut this.tls,
+            &mut this.plaintext,
+        )
+        .set_eof(!this.state.readable());
         stream.as_mut_pin().poll_write(cx, buf)
     }
 
@@ -540,8 +728,14 @@ where
         bufs: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
-        let mut stream =
-            Stream::new(&mut this.io, &mut this.session).set_eof(!this.state.readable());
+        let mut stream = Stream::new(
+            &mut this.io,
+            &mut this.session,
+            &mut this.input,
+            &mut this.tls,
+            &mut this.plaintext,
+        )
+        .set_eof(!this.state.readable());
         stream.as_mut_pin().poll_write_vectored(cx, bufs)
     }
 
@@ -552,20 +746,35 @@ where
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        let mut stream =
-            Stream::new(&mut this.io, &mut this.session).set_eof(!this.state.readable());
+        let mut stream = Stream::new(
+            &mut this.io,
+            &mut this.session,
+            &mut this.input,
+            &mut this.tls,
+            &mut this.plaintext,
+        )
+        .set_eof(!this.state.readable());
         stream.as_mut_pin().poll_flush(cx)
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         if self.state.writeable() {
-            self.session.send_close_notify();
+            let this = self.as_mut().get_mut();
+            this.session
+                .send_close_notify(this.tls.append_vec())
+                .map_err(io::Error::other)?;
             self.state.shutdown_write();
         }
 
         let this = self.get_mut();
-        let mut stream =
-            Stream::new(&mut this.io, &mut this.session).set_eof(!this.state.readable());
+        let mut stream = Stream::new(
+            &mut this.io,
+            &mut this.session,
+            &mut this.input,
+            &mut this.tls,
+            &mut this.plaintext,
+        )
+        .set_eof(!this.state.readable());
         stream.as_mut_pin().poll_shutdown(cx)
     }
 }
