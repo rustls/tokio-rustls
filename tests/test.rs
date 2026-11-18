@@ -12,7 +12,7 @@ use futures_util::future::TryFutureExt;
 use rcgen::CertifiedKey;
 use rustls::crypto::aws_lc_rs::default_provider;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
-use rustls::{ClientConfig, DEFAULT_VERSIONS, RootCertStore, ServerConfig};
+use rustls::{AlertDescription, ClientConfig, DEFAULT_VERSIONS, RootCertStore, ServerConfig};
 use tokio::io::{
     AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, DuplexStream, ReadBuf, copy,
     split,
@@ -294,6 +294,17 @@ async fn acceptor_alert() {
 
 #[tokio::test]
 async fn lazy_config_acceptor_alert() {
+    lazy_config_acceptor_alert_impl(|io| io).await
+}
+
+#[tokio::test]
+async fn lazy_config_acceptor_alert_flushed() {
+    lazy_config_acceptor_alert_impl(utils::FlushWrapper::new).await
+}
+
+async fn lazy_config_acceptor_alert_impl<IO: AsyncRead + AsyncWrite + Unpin>(
+    wrap: impl FnOnce(DuplexStream) -> IO,
+) {
     // Intentionally small so that we have to call alert.write several times
     let (mut cstream, sstream) = tokio::io::duplex(2);
 
@@ -308,7 +319,7 @@ async fn lazy_config_acceptor_alert() {
         tx.send(buf).unwrap();
     });
 
-    let acceptor = LazyConfigAcceptor::new(rustls::server::Acceptor::default(), sstream);
+    let acceptor = LazyConfigAcceptor::new(rustls::server::Acceptor::default(), wrap(sstream));
 
     let Ok(accept_result) = time::timeout(Duration::from_secs(3), acceptor).await else {
         panic!("timeout");
@@ -322,6 +333,55 @@ async fn lazy_config_acceptor_alert() {
 
     let fatal_alert_decode_error = b"\x15\x03\x03\x00\x02\x02\x32";
     assert_eq!(received, fatal_alert_decode_error)
+}
+
+#[tokio::test]
+async fn handshake_alert_flushed() {
+    alert_flushed(false).await
+}
+
+#[tokio::test]
+async fn lazy_handshake_alert_flushed() {
+    alert_flushed(true).await
+}
+
+async fn alert_flushed(lazy: bool) {
+    let (mut sconfig, mut cconfig) = utils::make_configs();
+    sconfig.alpn_protocols = vec![b"h2".to_vec()];
+    cconfig.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let (cstream, sstream) = tokio::io::duplex(1024);
+
+    let server = tokio::spawn(async move {
+        // FlushWrapper only writes on flush, and the stream is dropped with the error.
+        let io = utils::FlushWrapper::new(sstream);
+        let sconfig = Arc::new(sconfig);
+        let failed = match lazy {
+            true => {
+                let start = LazyConfigAcceptor::new(Default::default(), io)
+                    .await
+                    .unwrap();
+                start.into_stream(sconfig).await.is_err()
+            }
+            false => TlsAcceptor::from(sconfig).accept(io).await.is_err(),
+        };
+        assert!(failed);
+    });
+
+    let domain = ServerName::try_from("foobar.com").unwrap();
+    let connect = TlsConnector::from(Arc::new(cconfig)).connect(domain, cstream);
+    let Ok(Err(err)) = time::timeout(Duration::from_secs(3), connect).await else {
+        panic!("timeout or unexpected success");
+    };
+    let err = err
+        .into_inner()
+        .unwrap()
+        .downcast::<rustls::Error>()
+        .unwrap();
+    assert_eq!(
+        *err,
+        rustls::Error::AlertReceived(AlertDescription::NoApplicationProtocol)
+    );
+    server.await.unwrap();
 }
 
 #[tokio::test]
