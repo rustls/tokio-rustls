@@ -15,8 +15,8 @@ use rcgen::CertifiedKey;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use rustls::{ClientConfig, RootCertStore, ServerConfig};
 use tokio::io::{
-    AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, DuplexStream, ReadBuf, copy,
-    split,
+    AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, BufStream, DuplexStream, ReadBuf,
+    copy, split,
 };
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
@@ -295,7 +295,8 @@ async fn acceptor_alert() {
 
 #[tokio::test]
 async fn lazy_config_acceptor_alert() {
-    // Intentionally small so that we have to call alert.write several times
+    // The alert starts with short writes to the duplex stream. The last three
+    // bytes fit in the write buffer and reach the client only on flush.
     let (mut cstream, sstream) = tokio::io::duplex(2);
 
     let (tx, rx) = oneshot::channel();
@@ -309,7 +310,8 @@ async fn lazy_config_acceptor_alert() {
         tx.send(buf).unwrap();
     });
 
-    let acceptor = LazyConfigAcceptor::new(rustls::server::Acceptor::default(), sstream);
+    let io = BufStream::with_capacity(8, 4, sstream);
+    let acceptor = LazyConfigAcceptor::new(rustls::server::Acceptor::default(), io);
 
     let Ok(accept_result) = time::timeout(Duration::from_secs(3), acceptor).await else {
         panic!("timeout");
