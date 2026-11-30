@@ -31,6 +31,11 @@ pub(crate) enum MidHandshake<IS: IoSession> {
         io: IS::Io,
         error: io::Error,
     },
+    /// The handshake failed with an alert queued: write and flush it before resolving.
+    FlushAlert {
+        stream: IS,
+        error: io::Error,
+    },
 }
 
 impl<IS, SD> Future for MidHandshake<IS>
@@ -57,12 +62,39 @@ where
                         *this = Self::SendAlert { io, error, alert };
                         return Poll::Pending;
                     }
-                    Err(_) | Ok(0) => return Poll::Ready(Err((error, io))),
+                    Err(_) => return Poll::Ready(Err((error, io))),
+                    Ok(0) => {
+                        if Pin::new(&mut io).poll_flush(cx).is_pending() {
+                            *this = Self::SendAlert { io, error, alert };
+                            return Poll::Pending;
+                        }
+                        return Poll::Ready(Err((error, io)));
+                    }
                     Ok(_) => {}
                 };
             },
             // Starting the handshake returned an error; fail the future immediately.
             Self::Error { io, error } => return Poll::Ready(Err((error, io))),
+            Self::FlushAlert { mut stream, error } => {
+                let (_, io, session, _) = stream.get_mut();
+                let mut tls_stream = Stream::new(io, session);
+                // Not `Stream::poll_flush`: a failed session's writer returns the error again.
+                let pending = loop {
+                    if !tls_stream.session.wants_write() {
+                        break Pin::new(&mut tls_stream.io).poll_flush(cx).is_pending();
+                    }
+                    match tls_stream.write_io(cx) {
+                        Poll::Ready(Ok(n)) if n > 0 => {}
+                        Poll::Pending => break true,
+                        Poll::Ready(_) => break false,
+                    }
+                };
+                if pending {
+                    *this = Self::FlushAlert { stream, error };
+                    return Poll::Pending;
+                }
+                return Poll::Ready(Err((error, stream.into_io())));
+            }
             _ => panic!("unexpected polling after handshake"),
         };
 
@@ -76,6 +108,14 @@ where
                 ( $e:expr ) => {
                     match $e {
                         Poll::Ready(Ok(x)) => x,
+                        // A TLS error has an alert queued or written by the last-gasp write in
+                        // `read_io`; a transport error resolves at once.
+                        Poll::Ready(Err(err))
+                            if err.get_ref().is_some_and(|e| e.is::<rustls::Error>()) =>
+                        {
+                            *this = MidHandshake::FlushAlert { stream, error: err };
+                            return Pin::new(this).poll(cx);
+                        }
                         Poll::Ready(Err(err)) => return Poll::Ready(Err((err, stream.into_io()))),
                         Poll::Pending => {
                             *need_flush = tls_stream.need_flush;
