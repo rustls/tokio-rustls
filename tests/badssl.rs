@@ -9,9 +9,8 @@ use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
 use tokio_rustls::rustls::crypto::CryptoProvider;
-use tokio_rustls::rustls::crypto::aws_lc_rs::{default_provider, kx_group};
 use tokio_rustls::rustls::pki_types::ServerName;
-use tokio_rustls::rustls::{ClientConfig, DEFAULT_VERSIONS};
+use tokio_rustls::rustls::{self, ClientConfig};
 
 async fn get(
     config: Arc<ClientConfig>,
@@ -48,11 +47,15 @@ async fn test_tls12_vectored() -> io::Result<()> {
 async fn test_tls12_impl(vectored: bool) -> io::Result<()> {
     let mut root_store = rustls::RootCertStore::empty();
     root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    let config = rustls::ClientConfig::builder_with_provider(provider())
-        .with_protocol_versions(&[&rustls::version::TLS12])
-        .unwrap()
+    let mut provider = provider();
+    provider.tls13_cipher_suites = Vec::new().into();
+
+    let mut config = rustls::ClientConfig::builder(Arc::new(provider))
         .with_root_certificates(root_store)
-        .with_no_client_auth();
+        .with_no_client_auth()
+        .unwrap();
+    // This interoperability endpoint does not negotiate RFC 7627 EMS.
+    config.require_ems = false;
 
     let config = Arc::new(config);
     let domain = "tls-v1-2.badssl.com";
@@ -87,11 +90,12 @@ async fn test_modern_vectored() -> io::Result<()> {
 async fn test_modern_impl(vectored: bool) -> io::Result<()> {
     let mut root_store = rustls::RootCertStore::empty();
     root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    let config = rustls::ClientConfig::builder_with_provider(provider())
-        .with_protocol_versions(DEFAULT_VERSIONS)
-        .unwrap()
+    let mut config = rustls::ClientConfig::builder(Arc::new(provider()))
         .with_root_certificates(root_store)
-        .with_no_client_auth();
+        .with_no_client_auth()
+        .unwrap();
+    // This interoperability endpoint does not negotiate RFC 7627 EMS.
+    config.require_ems = false;
     let config = Arc::new(config);
     let domain = "mozilla-modern.badssl.com";
 
@@ -105,12 +109,18 @@ async fn test_modern_impl(vectored: bool) -> io::Result<()> {
     Ok(())
 }
 
-/// The default aws-lc-rs provider without post-quantum key exchange
-fn provider() -> Arc<CryptoProvider> {
-    Arc::new(CryptoProvider {
-        kx_groups: vec![kx_group::X25519, kx_group::SECP256R1, kx_group::SECP384R1],
-        ..default_provider()
-    })
+/// Use only the classical groups supported by the interoperability endpoints.
+fn provider() -> CryptoProvider {
+    use rustls::crypto::kx::NamedGroup;
+
+    let mut provider = (*utils::provider()).clone();
+    provider.kx_groups.to_mut().retain(|group| {
+        matches!(
+            group.name(),
+            NamedGroup::X25519 | NamedGroup::secp256r1 | NamedGroup::secp384r1
+        )
+    });
+    provider
 }
 
 // Include `utils` module
