@@ -185,6 +185,47 @@ async fn test_lazy_config_acceptor() -> io::Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn lazy_config_acceptor_resumption_data() -> io::Result<()> {
+    use rustls::HandshakeKind;
+
+    let (server, client) = utils::make_configs();
+    let server = Arc::new(server);
+    let connector = TlsConnector::from(Arc::new(client));
+    let domain = ServerName::try_from(utils::TEST_SERVER_DOMAIN).unwrap();
+    let ticket_data = b"application data";
+
+    for kind in [HandshakeKind::Full, HandshakeKind::Resumed] {
+        let (client_io, server_io) = tokio::io::duplex(1200);
+        let connect = async {
+            let mut stream = connector.connect(domain.clone(), client_io).await?;
+            // Read through close_notify so the client processes the session tickets.
+            assert_eq!(stream.read(&mut [0]).await?, 0);
+            Ok(())
+        };
+        let accept = async {
+            let mut start = LazyConfigAcceptor::new(server_io).await?;
+            if kind == HandshakeKind::Full {
+                start.set_resumption_data(ticket_data).unwrap();
+            }
+            let mut stream = start.into_stream(server.clone()).await?;
+            let (_, conn) = stream.get_ref();
+            assert_eq!(conn.handshake_kind(), Some(kind));
+            assert_eq!(
+                conn.side().received_resumption_data(),
+                (kind == HandshakeKind::Resumed).then_some(ticket_data.as_slice()),
+            );
+            stream.shutdown().await
+        };
+        time::timeout(Duration::from_secs(5), async {
+            tokio::try_join!(connect, accept)
+        })
+        .await
+        .expect("lazy handshake timed out")?;
+    }
+    Ok(())
+}
+
 // This test is a follow-up from https://github.com/tokio-rs/tls/issues/85
 #[tokio::test]
 async fn lazy_config_acceptor_eof() {
