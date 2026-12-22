@@ -10,9 +10,9 @@ use std::{future, thread};
 
 use futures_util::future::TryFutureExt;
 use rcgen::CertifiedKey;
-use rustls::crypto::aws_lc_rs::default_provider;
+use rustls::crypto::Identity;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
-use rustls::{ClientConfig, DEFAULT_VERSIONS, RootCertStore, ServerConfig};
+use rustls::{ClientConfig, RootCertStore, ServerConfig};
 use tokio::io::{
     AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, DuplexStream, ReadBuf, copy,
     split,
@@ -22,7 +22,6 @@ use tokio::sync::oneshot;
 use tokio::{runtime, time};
 use tokio_rustls::{LazyConfigAcceptor, TlsAcceptor, TlsConnector};
 
-#[expect(clippy::incompatible_msrv)]
 static TEST_SERVER: LazyLock<SocketAddr> = LazyLock::new(|| {
     let (config, _) = utils::make_configs();
     let acceptor = TlsAcceptor::from(Arc::new(config));
@@ -162,11 +161,14 @@ async fn test_lazy_config_acceptor() -> io::Result<()> {
         client.read_to_end(&mut buf).await.unwrap();
     });
 
-    let acceptor = LazyConfigAcceptor::new(rustls::server::Acceptor::default(), sstream);
+    let acceptor = LazyConfigAcceptor::new(sstream);
     let start = acceptor.await.unwrap();
     let ch = start.client_hello();
 
-    assert_eq!(ch.server_name(), Some("foobar.com"));
+    assert_eq!(
+        ch.server_name().map(|name| name.as_ref()),
+        Some("foobar.com")
+    );
     assert_eq!(
         ch.alpn()
             .map(|protos| protos.collect::<Vec<_>>())
@@ -187,7 +189,7 @@ async fn test_lazy_config_acceptor() -> io::Result<()> {
 #[tokio::test]
 async fn lazy_config_acceptor_eof() {
     let buf = Cursor::new(Vec::new());
-    let acceptor = LazyConfigAcceptor::new(rustls::server::Acceptor::default(), buf);
+    let acceptor = LazyConfigAcceptor::new(buf);
 
     let accept_result = match time::timeout(Duration::from_secs(3), acceptor).await {
         Ok(res) => res,
@@ -215,7 +217,7 @@ async fn lazy_config_acceptor_take_io() -> Result<(), rustls::Error> {
         tx.send(buf).unwrap();
     });
 
-    let acceptor = LazyConfigAcceptor::new(rustls::server::Acceptor::default(), sstream);
+    let acceptor = LazyConfigAcceptor::new(sstream);
     futures_util::pin_mut!(acceptor);
     if (acceptor.as_mut().await).is_ok() {
         panic!("Expected Err(err)");
@@ -272,7 +274,7 @@ async fn acceptor_alert() {
         tx.send(buf).unwrap();
     });
 
-    let accept = LazyConfigAcceptor::new(rustls::server::Acceptor::default(), sstream);
+    let accept = LazyConfigAcceptor::new(utils::FlushWrapper::new(sstream));
 
     let Ok(Ok(start_handshake)) = time::timeout(Duration::from_secs(3), accept).await else {
         panic!("timeout");
@@ -293,6 +295,34 @@ async fn acceptor_alert() {
 }
 
 #[tokio::test]
+async fn acceptor_alert_flushes_buffered_writer() {
+    let (sconfig, _) = utils::make_configs();
+    let (mut client, server) = tokio::io::duplex(64);
+
+    let peer = tokio::spawn(async move {
+        client.write_all(b"not tls").await.unwrap();
+        client.shutdown().await.unwrap();
+        let mut received = Vec::new();
+        client.read_to_end(&mut received).await.unwrap();
+        received
+    });
+
+    let acceptor = TlsAcceptor::from(Arc::new(sconfig));
+    let (error, io) = acceptor
+        .accept(utils::FlushWrapper::new(server))
+        .into_fallible()
+        .await
+        .unwrap_err();
+
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    assert!(!io.has_pending_output());
+    drop(io);
+
+    let received = peer.await.unwrap();
+    assert_eq!(received, b"\x15\x03\x03\x00\x02\x02\x32");
+}
+
+#[tokio::test]
 async fn lazy_config_acceptor_alert() {
     // Intentionally small so that we have to call alert.write several times
     let (mut cstream, sstream) = tokio::io::duplex(2);
@@ -308,7 +338,7 @@ async fn lazy_config_acceptor_alert() {
         tx.send(buf).unwrap();
     });
 
-    let acceptor = LazyConfigAcceptor::new(rustls::server::Acceptor::default(), sstream);
+    let acceptor = LazyConfigAcceptor::new(utils::FlushWrapper::new(sstream));
 
     let Ok(accept_result) = time::timeout(Duration::from_secs(3), acceptor).await else {
         panic!("timeout");
@@ -380,23 +410,21 @@ async fn propagate_connection_aborted() {
     let cert = CertificateDer::from(cert);
     let signing_key = PrivateKeyDer::from(signing_key);
 
-    let provider = Arc::new(default_provider());
-    let server_config = ServerConfig::builder_with_provider(provider.clone())
-        .with_protocol_versions(DEFAULT_VERSIONS)
-        .unwrap()
+    let provider = utils::provider();
+    let identity = Arc::new(Identity::from_cert_chain(vec![cert.clone()]).unwrap());
+    let server_config = ServerConfig::builder(provider.clone())
         .with_no_client_auth()
-        .with_single_cert(vec![cert.clone()], signing_key)
+        .with_single_cert(identity, signing_key)
         .unwrap();
 
-    let client_config = ClientConfig::builder_with_provider(provider)
-        .with_protocol_versions(DEFAULT_VERSIONS)
-        .unwrap()
+    let client_config = ClientConfig::builder(provider)
         .with_root_certificates({
             let mut roots = RootCertStore::empty();
             roots.add(cert).unwrap();
             roots
         })
-        .with_no_client_auth();
+        .with_no_client_auth()
+        .unwrap();
 
     let (client_io, server_io) = tokio::io::duplex(16 * 1024);
     let trigger_connection_aborted = AtomicBool::new(false);

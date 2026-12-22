@@ -33,7 +33,6 @@ fn regenerate_certs() {
     let end_entity_key = KeyPair::generate().unwrap();
     let mut end_entity_params =
         CertificateParams::new(vec![utils::TEST_SERVER_DOMAIN.to_string()]).unwrap();
-    end_entity_params.is_ca = IsCa::ExplicitNoCa;
     end_entity_params.extended_key_usages = vec![
         ExtendedKeyUsagePurpose::ServerAuth,
         ExtendedKeyUsagePurpose::ClientAuth,
