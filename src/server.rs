@@ -200,7 +200,14 @@ where
                         this.alert = Some((err, alert));
                         return Poll::Pending;
                     }
-                    Ok(0) | Err(_) => {
+                    Err(_) => {
+                        return Poll::Ready(Err(io::Error::new(io::ErrorKind::InvalidData, err)));
+                    }
+                    Ok(0) => {
+                        if Pin::new(io).poll_flush(cx).is_pending() {
+                            this.alert = Some((err, alert));
+                            return Poll::Pending;
+                        }
                         return Poll::Ready(Err(io::Error::new(io::ErrorKind::InvalidData, err)));
                     }
                     Ok(_) => {
@@ -322,7 +329,9 @@ impl<IO> Accept<IO> {
 
     pub fn get_ref(&self) -> Option<&IO> {
         match &self.0 {
-            MidHandshake::Handshaking(sess) => Some(sess.get_ref().0),
+            MidHandshake::Handshaking(sess) | MidHandshake::FlushAlert { stream: sess, .. } => {
+                Some(sess.get_ref().0)
+            }
             MidHandshake::SendAlert { io, .. } => Some(io),
             MidHandshake::Error { io, .. } => Some(io),
             MidHandshake::End => None,
@@ -331,7 +340,9 @@ impl<IO> Accept<IO> {
 
     pub fn get_mut(&mut self) -> Option<&mut IO> {
         match &mut self.0 {
-            MidHandshake::Handshaking(sess) => Some(sess.get_mut().0),
+            MidHandshake::Handshaking(sess) | MidHandshake::FlushAlert { stream: sess, .. } => {
+                Some(sess.get_mut().0)
+            }
             MidHandshake::SendAlert { io, .. } => Some(io),
             MidHandshake::Error { io, .. } => Some(io),
             MidHandshake::End => None,
