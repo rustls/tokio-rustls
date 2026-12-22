@@ -293,6 +293,13 @@ where
         self.accepted.client_hello()
     }
 
+    /// Sets the application data to embed in future resumption tickets.
+    ///
+    /// See [`rustls::server::Accepted::set_resumption_data()`] for details.
+    pub fn set_resumption_data(&mut self, data: &[u8]) -> Result<(), rustls::Error> {
+        self.accepted.set_resumption_data(data)
+    }
+
     /// Returns a future that performs the rest of the TLS handshake using `config`.
     ///
     /// You likely want to wrap this in a timeout to bound the handshake time. Ideally
