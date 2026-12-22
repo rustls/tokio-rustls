@@ -14,8 +14,8 @@ use rustls::crypto::aws_lc_rs::default_provider;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use rustls::{ClientConfig, DEFAULT_VERSIONS, RootCertStore, ServerConfig};
 use tokio::io::{
-    AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, DuplexStream, ReadBuf, copy,
-    split,
+    AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, BufStream, DuplexStream, ReadBuf,
+    copy, split,
 };
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
@@ -294,7 +294,8 @@ async fn acceptor_alert() {
 
 #[tokio::test]
 async fn lazy_config_acceptor_alert() {
-    // Intentionally small so that we have to call alert.write several times
+    // The alert starts with short writes to the duplex stream. The last three
+    // bytes fit in the write buffer and reach the client only on flush.
     let (mut cstream, sstream) = tokio::io::duplex(2);
 
     let (tx, rx) = oneshot::channel();
@@ -308,14 +309,93 @@ async fn lazy_config_acceptor_alert() {
         tx.send(buf).unwrap();
     });
 
-    let acceptor = LazyConfigAcceptor::new(rustls::server::Acceptor::default(), sstream);
+    let io = BufStream::with_capacity(8, 4, sstream);
+    let acceptor = LazyConfigAcceptor::new(rustls::server::Acceptor::default(), io);
 
     let Ok(accept_result) = time::timeout(Duration::from_secs(3), acceptor).await else {
         panic!("timeout");
     };
 
-    assert!(accept_result.is_err());
+    // Even after the alert is fully written, the original rustls error is returned.
+    let err = accept_result.unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    assert!(err.get_ref().unwrap().is::<rustls::Error>());
 
+    let Ok(Ok(received)) = time::timeout(Duration::from_secs(3), rx).await else {
+        panic!("failed to receive");
+    };
+
+    let fatal_alert_decode_error = b"\x15\x03\x03\x00\x02\x02\x32";
+    assert_eq!(received, fatal_alert_decode_error)
+}
+
+#[tokio::test]
+async fn lazy_config_acceptor_return_http() {
+    let (mut cstream, sstream) = tokio::io::duplex(1024);
+
+    let (tx, rx) = oneshot::channel();
+
+    tokio::spawn(async move {
+        // This is write instead of write_all because of the short duplex size, which is necessarily
+        // symmetrical. We never finish writing because the LazyConfigAcceptor returns an error
+        let _ = cstream.write(b"not tls").await;
+        let mut buf = Vec::new();
+        cstream.read_to_end(&mut buf).await.unwrap();
+        tx.send(buf).unwrap();
+    });
+
+    let acceptor = LazyConfigAcceptor::new(rustls::server::Acceptor::default(), sstream)
+        .write_alert_on_reject(false);
+    tokio::pin!(acceptor);
+
+    let Ok(accept_result) = time::timeout(Duration::from_secs(3), acceptor.as_mut()).await else {
+        panic!("timeout");
+    };
+
+    assert!(accept_result.is_err());
+    let mut io = acceptor.take_io().unwrap();
+    io.write_all(b"HTTP/1.1 400 Invalid Input\r\n\r\n\r\nNot TLS\n")
+        .await
+        .unwrap();
+    io.shutdown().await.unwrap();
+
+    let Ok(Ok(received)) = time::timeout(Duration::from_secs(3), rx).await else {
+        panic!("failed to receive");
+    };
+
+    let recv = b"HTTP/1.1 400 Invalid Input\r\n\r\n\r\nNot TLS\n";
+    assert_eq!(received, recv)
+}
+
+#[tokio::test]
+async fn lazy_config_acceptor_manual_alert() {
+    let (mut cstream, sstream) = tokio::io::duplex(2);
+
+    let (tx, rx) = oneshot::channel();
+
+    tokio::spawn(async move {
+        // This is write instead of write_all because of the short duplex size, which is necessarily
+        // symmetrical. We never finish writing because the LazyConfigAcceptor returns an error
+        let _ = cstream.write(b"not tls").await;
+        let mut buf = Vec::new();
+        cstream.read_to_end(&mut buf).await.unwrap();
+        tx.send(buf).unwrap();
+    });
+
+    let acceptor = LazyConfigAcceptor::new(rustls::server::Acceptor::default(), sstream)
+        .write_alert_on_reject(false);
+    tokio::pin!(acceptor);
+
+    let Ok(accept_result) = time::timeout(Duration::from_secs(3), acceptor.as_mut()).await else {
+        panic!("timeout");
+    };
+    assert!(accept_result.is_err());
+    let mut io = acceptor.take_io().unwrap();
+    // At this point, a user may do something with the IO....
+    acceptor.write_held_alert(&mut io).await.unwrap();
+    assert!(acceptor.take_held_alert().is_none());
+    // The IO remains usable after writing the alert.
+    io.shutdown().await.unwrap();
     let Ok(Ok(received)) = time::timeout(Duration::from_secs(3), rx).await else {
         panic!("failed to receive");
     };

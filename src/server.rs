@@ -1,4 +1,4 @@
-use std::future::Future;
+use std::future::{Future, poll_fn};
 use std::io::{self, BufRead as _};
 #[cfg(unix)]
 use std::os::unix::io::{AsRawFd, RawFd};
@@ -97,7 +97,8 @@ impl TlsAcceptor {
 pub struct LazyConfigAcceptor<IO> {
     acceptor: rustls::server::Acceptor,
     io: Option<IO>,
-    alert: Option<(rustls::Error, AcceptedAlert)>,
+    alert: Option<AlertState>,
+    write_alert_on_reject: bool,
 }
 
 impl<IO> LazyConfigAcceptor<IO>
@@ -126,7 +127,53 @@ where
             acceptor,
             io: Some(io),
             alert: None,
+            write_alert_on_reject: true,
         }
+    }
+
+    /// Configure whether to write a TLS alert to the peer when the `ClientHello` is rejected.
+    ///
+    /// Defaults to `true`, in which case the acceptor writes and flushes the alert before
+    /// resolving to an error.
+    ///
+    /// If `false`, the acceptor resolves to an error immediately without writing anything,
+    /// and the alert is held back. The caller can then recover `io` with [`Self::take_io()`]
+    /// (for example, to answer in plaintext), and later write the alert with
+    /// [`Self::write_held_alert()`] or retrieve it with [`Self::take_held_alert()`].
+    pub fn write_alert_on_reject(mut self, write: bool) -> Self {
+        self.write_alert_on_reject = write;
+        self
+    }
+
+    /// Writes and flushes the alert held back due to `write_alert_on_reject(false)`.
+    ///
+    /// Does nothing if there is no held alert.
+    ///
+    /// # Cancel safety
+    ///
+    /// If the returned future is dropped before the alert has been fully written,
+    /// calling this method again with the same IO resumes writing it.
+    pub async fn write_held_alert(&mut self, io: &mut IO) -> io::Result<()> {
+        if !matches!(self.alert, Some(AlertState::Held(_))) {
+            return Ok(());
+        }
+
+        poll_fn(|cx| {
+            loop {
+                // Only drop the alert once fully written, so a cancelled call can be resumed.
+                let Some(AlertState::Held(alert)) = &mut self.alert else {
+                    return Pin::new(&mut *io).poll_flush(cx);
+                };
+
+                match alert.write(&mut SyncWriteAdapter { io: &mut *io, cx }) {
+                    Ok(0) => self.alert = None,
+                    Ok(_) => continue,
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Poll::Pending,
+                    Err(e) => return Poll::Ready(Err(e)),
+                }
+            }
+        })
+        .await
     }
 
     /// Takes back the client connection. Will return `None` if called more than once or if the
@@ -146,7 +193,10 @@ where
     /// let listener = tokio::net::TcpListener::bind("127.0.0.1:4443").await.unwrap();
     /// let (stream, _) = listener.accept().await.unwrap();
     ///
-    /// let acceptor = tokio_rustls::LazyConfigAcceptor::new(rustls::server::Acceptor::default(), stream);
+    /// let acceptor =
+    ///     tokio_rustls::LazyConfigAcceptor::new(rustls::server::Acceptor::default(), stream)
+    ///         // Don't write a TLS alert on rejection, since we answer with plaintext HTTP instead.
+    ///         .write_alert_on_reject(false);
     /// tokio::pin!(acceptor);
     ///
     /// match acceptor.as_mut().await {
@@ -173,6 +223,21 @@ where
     pub fn take_io(&mut self) -> Option<IO> {
         self.io.take()
     }
+
+    /// Takes the alert held back due to `write_alert_on_reject(false)`.
+    ///
+    /// Will return `None` if called more than once, if no alert was produced, or if alerts
+    /// are written automatically. If a call to [`Self::write_held_alert()`] was cancelled,
+    /// the returned alert contains only bytes that have yet to be written.
+    pub fn take_held_alert(&mut self) -> Option<AcceptedAlert> {
+        match self.alert.take() {
+            Some(AlertState::Held(alert)) => Some(alert),
+            other => {
+                self.alert = other;
+                None
+            }
+        }
+    }
 }
 
 impl<IO> Future for LazyConfigAcceptor<IO>
@@ -194,20 +259,32 @@ where
                 }
             };
 
-            if let Some((err, mut alert)) = this.alert.take() {
-                match alert.write(&mut SyncWriteAdapter { io, cx }) {
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                        this.alert = Some((err, alert));
+            match this.alert.take() {
+                Some(AlertState::Sending(err, mut alert)) => {
+                    let pending = loop {
+                        match alert.write(&mut SyncWriteAdapter { io: &mut *io, cx }) {
+                            Ok(0) => break Pin::new(io).poll_flush(cx).is_pending(),
+                            // `AcceptedAlert` tracks partial writes internally.
+                            Ok(_) => continue,
+                            Err(e) => break e.kind() == io::ErrorKind::WouldBlock,
+                        }
+                    };
+                    if pending {
+                        this.alert = Some(AlertState::Sending(err, alert));
                         return Poll::Pending;
                     }
-                    Ok(0) | Err(_) => {
-                        return Poll::Ready(Err(io::Error::new(io::ErrorKind::InvalidData, err)));
-                    }
-                    Ok(_) => {
-                        this.alert = Some((err, alert));
-                        continue;
-                    }
-                };
+                    // Surface the original handshake error even if delivering the alert failed.
+                    return Poll::Ready(Err(io::Error::new(io::ErrorKind::InvalidData, err)));
+                }
+                // We already returned the error. Keep the alert so it can still be taken.
+                Some(held @ AlertState::Held(_)) => {
+                    this.alert = Some(held);
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::Other,
+                        "acceptor cannot be polled after failure",
+                    )));
+                }
+                None => {}
             }
 
             let mut reader = SyncReadAdapter { io, cx };
@@ -224,12 +301,24 @@ where
                     return Poll::Ready(Ok(StartHandshake { accepted, io }));
                 }
                 Ok(None) => {}
-                Err((err, alert)) => {
-                    this.alert = Some((err, alert));
-                }
+                Err((err, alert)) => match this.write_alert_on_reject {
+                    true => this.alert = Some(AlertState::Sending(err, alert)),
+                    false => {
+                        this.alert = Some(AlertState::Held(alert));
+                        return Poll::Ready(Err(io::Error::new(io::ErrorKind::InvalidData, err)));
+                    }
+                },
             }
         }
     }
+}
+
+enum AlertState {
+    /// The alert is being written or flushed; once done, `rustls::Error` is returned.
+    Sending(rustls::Error, AcceptedAlert),
+    /// The error was already returned; the alert waits for `take_held_alert()`
+    /// or `write_held_alert()`.
+    Held(AcceptedAlert),
 }
 
 /// An incoming connection received through [`LazyConfigAcceptor`].
