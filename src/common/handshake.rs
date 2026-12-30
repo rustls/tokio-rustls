@@ -1,22 +1,23 @@
 use std::future::Future;
-use std::ops::{Deref, DerefMut};
 use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::{io, mem};
 
-use rustls::server::AcceptedAlert;
-use rustls::{ConnectionCommon, SideData};
 use tokio::io::{AsyncRead, AsyncWrite};
 
-use crate::common::{Stream, SyncWriteAdapter, TlsState};
+use super::{CursorVec, poll_drain_tls};
 
 pub(crate) trait IoSession {
     type Io;
-    type Session;
+    type Output;
 
     fn skip_handshake(&self) -> bool;
-    fn get_mut(&mut self) -> (&mut TlsState, &mut Self::Io, &mut Self::Session, &mut bool);
-    fn into_io(self) -> Self::Io;
+    fn poll_handshake(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>>
+    where
+        Self::Io: AsyncRead + AsyncWrite + Unpin;
+    fn need_flush(&self) -> bool;
+    fn into_io_tls(self) -> (Self::Io, CursorVec);
+    fn into_output(self) -> Self::Output;
 }
 
 pub(crate) enum MidHandshake<IS: IoSession> {
@@ -24,7 +25,7 @@ pub(crate) enum MidHandshake<IS: IoSession> {
     End,
     SendAlert {
         io: IS::Io,
-        alert: AcceptedAlert,
+        alert: CursorVec,
         error: io::Error,
     },
     Error {
@@ -33,66 +34,61 @@ pub(crate) enum MidHandshake<IS: IoSession> {
     },
 }
 
-impl<IS, SD> Future for MidHandshake<IS>
+impl<IS> Future for MidHandshake<IS>
 where
     IS: IoSession + Unpin,
     IS::Io: AsyncRead + AsyncWrite + Unpin,
-    IS::Session: DerefMut + Deref<Target = ConnectionCommon<SD>> + Unpin,
-    SD: SideData,
 {
-    type Output = Result<IS, (io::Error, IS::Io)>;
+    type Output = Result<IS::Output, (io::Error, IS::Io)>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
-
-        let mut stream = match mem::replace(this, Self::End) {
-            Self::Handshaking(stream) => stream,
-            Self::SendAlert {
-                mut io,
-                mut alert,
-                error,
-            } => loop {
-                match alert.write(&mut SyncWriteAdapter { io: &mut io, cx }) {
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                        *this = Self::SendAlert { io, error, alert };
-                        return Poll::Pending;
+        loop {
+            match mem::replace(this, Self::End) {
+                Self::Handshaking(mut stream) => {
+                    if stream.skip_handshake() {
+                        return Poll::Ready(Ok(stream.into_output()));
                     }
-                    Err(_) | Ok(0) => return Poll::Ready(Err((error, io))),
-                    Ok(_) => {}
-                };
-            },
-            // Starting the handshake returned an error; fail the future immediately.
-            Self::Error { io, error } => return Poll::Ready(Err((error, io))),
-            _ => panic!("unexpected polling after handshake"),
-        };
-
-        if !stream.skip_handshake() {
-            let (state, io, session, need_flush) = stream.get_mut();
-            let mut tls_stream = Stream::new(io, session)
-                .set_eof(!state.readable())
-                .set_need_flush(*need_flush);
-
-            macro_rules! try_poll {
-                ( $e:expr ) => {
-                    match $e {
-                        Poll::Ready(Ok(x)) => x,
-                        Poll::Ready(Err(err)) => return Poll::Ready(Err((err, stream.into_io()))),
+                    match stream.poll_handshake(cx) {
+                        Poll::Ready(Ok(())) => return Poll::Ready(Ok(stream.into_output())),
                         Poll::Pending => {
-                            *need_flush = tls_stream.need_flush;
-                            *this = MidHandshake::Handshaking(stream);
+                            *this = Self::Handshaking(stream);
                             return Poll::Pending;
                         }
+                        Poll::Ready(Err(error)) => {
+                            let need_flush = stream.need_flush();
+                            let tls_error = error
+                                .get_ref()
+                                .is_some_and(|cause| cause.is::<rustls::Error>());
+                            let (io, alert) = stream.into_io_tls();
+                            if !tls_error || (alert.is_empty() && !need_flush) {
+                                return Poll::Ready(Err((error, io)));
+                            }
+                            *this = Self::SendAlert { io, alert, error };
+                        }
                     }
-                };
+                }
+                Self::SendAlert {
+                    mut io,
+                    mut alert,
+                    error,
+                } => {
+                    let mut need_flush = false;
+                    let sent = match poll_drain_tls(&mut io, &mut alert, &mut need_flush, cx) {
+                        Poll::Ready(Ok(())) => Pin::new(&mut io).poll_flush(cx),
+                        other => other,
+                    };
+                    match sent {
+                        Poll::Pending => {
+                            *this = Self::SendAlert { io, alert, error };
+                            return Poll::Pending;
+                        }
+                        Poll::Ready(_) => return Poll::Ready(Err((error, io))),
+                    }
+                }
+                Self::Error { io, error } => return Poll::Ready(Err((error, io))),
+                Self::End => panic!("unexpected polling after handshake"),
             }
-
-            while tls_stream.session.is_handshaking() {
-                try_poll!(tls_stream.handshake(cx));
-            }
-
-            try_poll!(Pin::new(&mut tls_stream).poll_flush(cx));
         }
-
-        Poll::Ready(Ok(stream))
     }
 }

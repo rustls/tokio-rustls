@@ -2,14 +2,7 @@
 //!
 //! # Why do I need to call `poll_flush`?
 //!
-//! Most TLS implementations will have an internal buffer to improve throughput,
-//! and rustls is no exception.
-//!
-//! When we write data to `TlsStream`, we always write rustls buffer first,
-//! then take out rustls encrypted data packet, and write it to data channel (like TcpStream).
-//! When data channel is pending, some data may remain in rustls buffer.
-//!
-//! `tokio-rustls` To keep it simple and correct, [TlsStream] will behave like `BufWriter`.
+//! [`TlsStream`] buffers encrypted TLS records before writing them to the underlying I/O.
 //! For `TlsStream<TcpStream>`, this means that data written by `poll_write` is not guaranteed to be written to `TcpStream`.
 //! You must call `poll_flush` to ensure that it is written to `TcpStream`.
 //!
@@ -91,19 +84,26 @@ impl<T> TlsStream<T> {
         }
     }
 
-    pub fn get_mut(&mut self) -> (&mut T, &mut CommonState) {
+    pub fn get_mut(&mut self) -> (&mut T, TlsConnectionMut<'_>) {
         use TlsStream::*;
         match self {
             Client(io) => {
                 let (io, session) = io.get_mut();
-                (io, &mut *session)
+                (io, TlsConnectionMut::Client(session))
             }
             Server(io) => {
                 let (io, session) = io.get_mut();
-                (io, &mut *session)
+                (io, TlsConnectionMut::Server(session))
             }
         }
     }
+}
+
+/// Mutable access to either side's rustls connection.
+#[derive(Debug)]
+pub enum TlsConnectionMut<'a> {
+    Client(&'a mut rustls::Connection<rustls::ClientSide, rustls::Tcp>),
+    Server(&'a mut rustls::Connection<rustls::ServerSide, rustls::Tcp>),
 }
 
 impl<T> From<client::TlsStream<T>> for TlsStream<T> {

@@ -1,5 +1,5 @@
 use std::future::Future;
-use std::io::{self, BufRead as _};
+use std::io;
 #[cfg(unix)]
 use std::os::unix::io::{AsRawFd, RawFd};
 #[cfg(windows)]
@@ -10,11 +10,16 @@ use std::sync::Arc;
 use std::task::Waker;
 use std::task::{Context, Poll};
 
+#[cfg(feature = "early-data")]
+use rustls::crypto::cipher::OutboundPlain;
+use rustls::enums::ApplicationProtocol;
 use rustls::pki_types::ServerName;
-use rustls::{ClientConfig, ClientConnection};
+use rustls::{ClientConfig, ClientSide, Connection, Tcp, VecInput};
 use tokio::io::{AsyncBufRead, AsyncRead, AsyncWrite, ReadBuf};
 
-use crate::common::{IoSession, MidHandshake, Stream, TlsState};
+#[cfg(feature = "early-data")]
+use crate::common::DEFAULT_BUFFER_LIMIT;
+use crate::common::{CursorVec, IoSession, MidHandshake, Stream, TlsState};
 
 /// A wrapper around a `rustls::ClientConfig`, providing an async `connect` method.
 #[derive(Clone)]
@@ -54,15 +59,12 @@ impl TlsConnector {
     /// As with [`Self::connect()`] you likely want to wrap this in a timeout to
     /// bound the handshake time.
     ///
-    /// The `f` handler is given a mutable reference to a [`ClientConnection`][] that can
-    /// be used for tasks like writing early data.
-    ///
-    /// [`ClientConnection`]: https://docs.rs/rustls/latest/rustls/client/struct.ClientConnection.html
+    /// The callback receives the client [`Connection`] before the handshake is driven.
     #[inline]
     pub fn connect_with<IO, F>(&self, domain: ServerName<'static>, stream: IO, f: F) -> Connect<IO>
     where
         IO: AsyncRead + AsyncWrite + Unpin,
-        F: FnOnce(&mut ClientConnection),
+        F: FnOnce(&mut Connection<ClientSide, Tcp>),
     {
         self.connect_impl(domain, stream, None, f)
     }
@@ -76,17 +78,28 @@ impl TlsConnector {
     ) -> Connect<IO>
     where
         IO: AsyncRead + AsyncWrite + Unpin,
-        F: FnOnce(&mut ClientConnection),
+        F: FnOnce(&mut Connection<ClientSide, Tcp>),
     {
-        let alpn = alpn_protocols.unwrap_or_else(|| self.inner.alpn_protocols.clone());
-        let mut session = match ClientConnection::new_with_alpn(self.inner.clone(), domain, alpn) {
+        let builder = self.inner.connect(domain);
+        let builder = if let Some(alpn_protocols) = alpn_protocols {
+            builder.with_alpn(
+                alpn_protocols
+                    .into_iter()
+                    .map(ApplicationProtocol::from)
+                    .collect(),
+            )
+        } else {
+            builder
+        };
+        let mut tls = Vec::new();
+        let mut session = match builder.build(&mut tls) {
             Ok(session) => session,
             Err(error) => {
                 return Connect(MidHandshake::Error {
                     io: stream,
                     // TODO(eliza): should this really return an `io::Error`?
                     // Probably not...
-                    error: io::Error::new(io::ErrorKind::Other, error),
+                    error: io::Error::other(error),
                 });
             }
         };
@@ -112,6 +125,9 @@ impl TlsConnector {
             early_waker: None,
 
             session,
+            input: VecInput::default(),
+            tls: CursorVec::from_vec(tls),
+            plaintext: CursorVec::default(),
         }))
     }
 
@@ -164,15 +180,12 @@ impl TlsConnectorWithAlpn<'_> {
     /// As with [`Self::connect()`] you likely want to wrap this in a timeout to
     /// bound the handshake time.
     ///
-    /// The `f` handler is given a mutable reference to a [`ClientConnection`][] that can
-    /// be used for tasks like writing early data.
-    ///
-    /// [`ClientConnection`]: https://docs.rs/rustls/latest/rustls/client/struct.ClientConnection.html
+    /// The callback receives the client [`Connection`] before the handshake is driven.
     #[inline]
     pub fn connect_with<IO, F>(self, domain: ServerName<'static>, stream: IO, f: F) -> Connect<IO>
     where
         IO: AsyncRead + AsyncWrite + Unpin,
-        F: FnOnce(&mut ClientConnection),
+        F: FnOnce(&mut Connection<ClientSide, Tcp>),
     {
         self.inner
             .connect_impl(domain, stream, Some(self.alpn_protocols), f)
@@ -231,10 +244,12 @@ pub struct FallibleConnect<IO>(MidHandshake<TlsStream<IO>>);
 
 /// A wrapper around an underlying raw stream which implements the TLS or SSL
 /// protocol.
-#[derive(Debug)]
 pub struct TlsStream<IO> {
     pub(crate) io: IO,
-    pub(crate) session: ClientConnection,
+    pub(crate) session: Connection<ClientSide, Tcp>,
+    pub(crate) input: VecInput,
+    pub(crate) tls: CursorVec,
+    pub(crate) plaintext: CursorVec,
     pub(crate) state: TlsState,
     pub(crate) need_flush: bool,
     /// Buffered error that occurred during batch reading
@@ -244,42 +259,69 @@ pub struct TlsStream<IO> {
     pub(crate) early_waker: Option<Waker>,
 }
 
+impl<IO: std::fmt::Debug> std::fmt::Debug for TlsStream<IO> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TlsStream")
+            .field("io", &self.io)
+            .field("session", &self.session)
+            .finish_non_exhaustive()
+    }
+}
+
 impl<IO> TlsStream<IO> {
     #[inline]
-    pub fn get_ref(&self) -> (&IO, &ClientConnection) {
+    pub fn get_ref(&self) -> (&IO, &Connection<ClientSide, Tcp>) {
         (&self.io, &self.session)
     }
 
     #[inline]
-    pub fn get_mut(&mut self) -> (&mut IO, &mut ClientConnection) {
+    pub fn get_mut(&mut self) -> (&mut IO, &mut Connection<ClientSide, Tcp>) {
         (&mut self.io, &mut self.session)
     }
 
-    #[inline]
-    pub fn into_inner(self) -> (IO, ClientConnection) {
-        (self.io, self.session)
+    /// Detaches the transport, preserving the TLS state and buffered data.
+    pub fn into_inner(self) -> (IO, TlsStream<()>) {
+        self.replace_io(())
     }
 
-    /// Assembles a stream from an `IO` and an established `session`.
+    /// Attaches a transport to detached TLS state or an established rustls connection.
     ///
-    /// This is the inverse of [`Self::into_inner()`]. It allows an established
-    /// connection to be wrapped around a different `IO`, for example to move it
-    /// to another runtime via `TcpStream::into_std()` and `TcpStream::from_std()`,
-    /// or to wrap a connection whose handshake was driven outside of this crate.
-    ///
-    /// `session` must have completed its handshake, because the `TlsStream` is
-    /// unable to drive handshakes (checked with a `debug_assert!`), and it must
-    /// not have been shut down. Plaintext already buffered in `session` remains
-    /// readable through the returned stream.
-    #[inline]
-    pub fn from_parts(io: IO, session: ClientConnection) -> Self {
+    /// When supplying a bare connection, the caller must have drained its I/O buffers.
+    pub fn from_parts(io: IO, session: impl Into<TlsStream<()>>) -> Self {
+        session.into().replace_io(io).1
+    }
+
+    fn replace_io<T>(self, io: T) -> (IO, TlsStream<T>) {
+        (
+            self.io,
+            TlsStream {
+                io,
+                session: self.session,
+                state: self.state,
+                need_flush: self.need_flush,
+                error: self.error,
+                input: self.input,
+                tls: self.tls,
+                plaintext: self.plaintext,
+                #[cfg(feature = "early-data")]
+                early_waker: self.early_waker,
+            },
+        )
+    }
+}
+
+impl From<Connection<ClientSide, Tcp>> for TlsStream<()> {
+    fn from(session: Connection<ClientSide, Tcp>) -> Self {
         debug_assert!(
             !session.is_handshaking(),
-            "TlsStream::from_parts() requires a completed handshake"
+            "expected an established connection"
         );
         Self {
-            io,
+            io: (),
             session,
+            input: VecInput::default(),
+            tls: CursorVec::default(),
+            plaintext: CursorVec::default(),
             state: TlsState::Stream,
             need_flush: false,
             error: None,
@@ -311,26 +353,41 @@ where
 
 impl<IO> IoSession for TlsStream<IO> {
     type Io = IO;
-    type Session = ClientConnection;
+    type Output = Self;
 
-    #[inline]
+    fn into_output(self) -> Self {
+        self
+    }
+
     fn skip_handshake(&self) -> bool {
         self.state.is_early_data()
     }
 
-    #[inline]
-    fn get_mut(&mut self) -> (&mut TlsState, &mut Self::Io, &mut Self::Session, &mut bool) {
-        (
-            &mut self.state,
+    fn need_flush(&self) -> bool {
+        self.need_flush
+    }
+
+    fn poll_handshake(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>>
+    where
+        IO: AsyncRead + AsyncWrite + Unpin,
+    {
+        let mut stream = Stream::new(
             &mut self.io,
             &mut self.session,
-            &mut self.need_flush,
+            &mut self.input,
+            &mut self.tls,
+            &mut self.plaintext,
         )
+        .set_eof(!self.state.readable())
+        .set_need_flush(self.need_flush);
+        let poll = stream.handshake(cx);
+        self.need_flush = stream.need_flush;
+        poll
     }
 
     #[inline]
-    fn into_io(self) -> Self::Io {
-        self.io
+    fn into_io_tls(self) -> (Self::Io, CursorVec) {
+        (self.io, self.tls)
     }
 }
 
@@ -408,8 +465,14 @@ where
             }
             TlsState::Stream | TlsState::WriteShutdown => {
                 let this = self.get_mut();
-                let stream =
-                    Stream::new(&mut this.io, &mut this.session).set_eof(!this.state.readable());
+                let stream = Stream::new(
+                    &mut this.io,
+                    &mut this.session,
+                    &mut this.input,
+                    &mut this.tls,
+                    &mut this.plaintext,
+                )
+                .set_eof(!this.state.readable());
 
                 match stream.poll_fill_buf(cx) {
                     Poll::Ready(Ok(buf)) => {
@@ -431,7 +494,7 @@ where
     }
 
     fn consume(mut self: Pin<&mut Self>, amt: usize) {
-        self.session.reader().consume(amt);
+        self.plaintext.consume(amt);
     }
 }
 
@@ -447,9 +510,15 @@ where
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
-        let mut stream = Stream::new(&mut this.io, &mut this.session)
-            .set_eof(!this.state.readable())
-            .set_need_flush(this.need_flush);
+        let mut stream = Stream::new(
+            &mut this.io,
+            &mut this.session,
+            &mut this.input,
+            &mut this.tls,
+            &mut this.plaintext,
+        )
+        .set_eof(!this.state.readable())
+        .set_need_flush(this.need_flush);
 
         #[cfg(feature = "early-data")]
         {
@@ -463,7 +532,10 @@ where
             )?;
             match written {
                 Poll::Ready(0) => {}
-                Poll::Ready(written) => return Poll::Ready(Ok(written)),
+                Poll::Ready(written) => {
+                    this.need_flush = stream.need_flush;
+                    return Poll::Ready(Ok(written));
+                }
                 Poll::Pending => {
                     this.need_flush = stream.need_flush;
                     return Poll::Pending;
@@ -482,9 +554,15 @@ where
         bufs: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
-        let mut stream = Stream::new(&mut this.io, &mut this.session)
-            .set_eof(!this.state.readable())
-            .set_need_flush(this.need_flush);
+        let mut stream = Stream::new(
+            &mut this.io,
+            &mut this.session,
+            &mut this.input,
+            &mut this.tls,
+            &mut this.plaintext,
+        )
+        .set_eof(!this.state.readable())
+        .set_need_flush(this.need_flush);
 
         #[cfg(feature = "early-data")]
         {
@@ -497,7 +575,10 @@ where
             )?;
             match written {
                 Poll::Ready(0) => {}
-                Poll::Ready(written) => return Poll::Ready(Ok(written)),
+                Poll::Ready(written) => {
+                    this.need_flush = stream.need_flush;
+                    return Poll::Ready(Ok(written));
+                }
                 Poll::Pending => {
                     this.need_flush = stream.need_flush;
                     return Poll::Pending;
@@ -515,9 +596,15 @@ where
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        let mut stream = Stream::new(&mut this.io, &mut this.session)
-            .set_eof(!this.state.readable())
-            .set_need_flush(this.need_flush);
+        let mut stream = Stream::new(
+            &mut this.io,
+            &mut this.session,
+            &mut this.input,
+            &mut this.tls,
+            &mut this.plaintext,
+        )
+        .set_eof(!this.state.readable())
+        .set_need_flush(this.need_flush);
 
         #[cfg(feature = "early-data")]
         {
@@ -547,13 +634,22 @@ where
         }
 
         if self.state.writeable() {
-            self.session.send_close_notify();
+            let this = self.as_mut().get_mut();
+            this.session
+                .send_close_notify(this.tls.append_vec())
+                .map_err(io::Error::other)?;
             self.state.shutdown_write();
         }
 
         let this = self.get_mut();
-        let mut stream =
-            Stream::new(&mut this.io, &mut this.session).set_eof(!this.state.readable());
+        let mut stream = Stream::new(
+            &mut this.io,
+            &mut this.session,
+            &mut this.input,
+            &mut this.tls,
+            &mut this.plaintext,
+        )
+        .set_eof(!this.state.readable());
         stream.as_mut_pin().poll_shutdown(cx)
     }
 }
@@ -561,7 +657,7 @@ where
 #[cfg(feature = "early-data")]
 fn poll_handle_early_data<IO>(
     state: &mut TlsState,
-    stream: &mut Stream<IO, ClientConnection>,
+    stream: &mut Stream<IO, ClientSide>,
     early_waker: &mut Option<Waker>,
     cx: &mut Context<'_>,
     bufs: &[io::IoSlice<'_>],
@@ -570,24 +666,35 @@ where
     IO: AsyncRead + AsyncWrite + Unpin,
 {
     if let TlsState::EarlyData(pos, data) = state {
-        use std::io::Write;
+        while !stream.tls.is_empty() {
+            match stream.write_io(cx) {
+                Poll::Ready(Ok(0)) => return Poll::Ready(Err(io::ErrorKind::WriteZero.into())),
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Ok(_)) => {}
+                Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+            }
+        }
 
         // write early data
         if let Some(mut early_data) = stream.session.early_data() {
             let mut written = 0;
+            let mut available = DEFAULT_BUFFER_LIMIT;
 
             for buf in bufs {
-                if buf.is_empty() {
+                if buf.is_empty() || available == 0 {
                     continue;
                 }
 
-                let len = match early_data.write(buf) {
-                    Ok(0) => break,
-                    Ok(n) => n,
-                    Err(err) => return Poll::Ready(Err(err)),
-                };
+                let buf = &buf[..buf.len().min(available)];
+                let len = early_data
+                    .write(OutboundPlain::from(buf), stream.tls.append_vec())
+                    .map_err(io::Error::other)?;
+                if len == 0 {
+                    break;
+                }
 
                 written += len;
+                available -= len;
                 data.extend_from_slice(&buf[..len]);
 
                 if len < buf.len() {
@@ -596,6 +703,12 @@ where
             }
 
             if written != 0 {
+                while !stream.tls.is_empty() {
+                    match stream.write_io(cx) {
+                        Poll::Ready(Ok(0)) | Poll::Pending | Poll::Ready(Err(_)) => break,
+                        Poll::Ready(Ok(_)) => {}
+                    }
+                }
                 return Poll::Ready(Ok(written));
             }
         }
@@ -606,7 +719,7 @@ where
         }
 
         // write early data (fallback)
-        if !stream.session.is_early_data_accepted() {
+        if !stream.session.side().is_early_data_accepted() {
             while *pos < data.len() {
                 let len = ready!(stream.as_mut_pin().poll_write(cx, &data[*pos..]))?;
                 *pos += len;
